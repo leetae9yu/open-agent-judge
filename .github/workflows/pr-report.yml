@@ -1,0 +1,226 @@
+name: AgentOJ PR Report
+
+on:
+  workflow_run:
+    workflows: [AgentOJ PR Judge]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Workflow run id containing agentoj-pr-judge-summary
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+  issues: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: agentoj-pr-report
+  cancel-in-progress: false
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout trusted reporter code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download sanitized summary artifact
+        id: download_summary
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const run_id = Number(process.env.RUN_ID);
+            const { owner, repo } = context.repo;
+            const run = await github.rest.actions.getWorkflowRun({ owner, repo, run_id });
+            if (run.data.name !== 'AgentOJ PR Judge') throw new Error('summary run is not AgentOJ PR Judge');
+            if (run.data.conclusion !== 'success') throw new Error(`summary run did not succeed: ${run.data.conclusion}`);
+            core.setOutput('judge_conclusion', run.data.conclusion);
+            core.setOutput('judge_event', run.data.event);
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { owner, repo, run_id });
+            const summaries = artifacts.filter((artifact) => artifact.name === 'agentoj-pr-judge-summary');
+            if (summaries.length !== 1) throw new Error(`expected exactly one sanitized summary artifact, found ${summaries.length}`);
+            const summary = summaries[0];
+            if (summary.size_in_bytes > 64 * 1024) throw new Error('sanitized summary artifact is oversized');
+            const download = await github.rest.actions.downloadArtifact({ owner, repo, artifact_id: summary.id, archive_format: 'zip' });
+            fs.mkdirSync('artifacts/report', { recursive: true });
+            fs.writeFileSync('artifacts/report/summary.zip', Buffer.from(download.data));
+
+      - name: Validate sanitized summary schema
+        run: |
+          unzip -p artifacts/report/summary.zip pr-judge-summary.json > artifacts/report/pr-judge-summary.json
+          node --experimental-strip-types --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { getImplementedProblemCatalog, listImplementedProblems, validateSanitizedPrJudgeSummary } from './src/index.ts';
+          const summary = JSON.parse(readFileSync('artifacts/report/pr-judge-summary.json', 'utf8'));
+          const catalog = getImplementedProblemCatalog(summary.problemId);
+          const options = {
+            enabledProblemIds: listImplementedProblems().map((problem) => problem.id),
+            enabledAdapterIds: listImplementedProblems().map((problem) => getImplementedProblemCatalog(problem.id)?.adapter.id).filter(Boolean),
+            benchmarkId: catalog?.benchmark.id,
+          };
+          const validation = validateSanitizedPrJudgeSummary(summary, options);
+          if (!validation.ok) throw new Error(validation.issues.map((issue) => issue.code).join(', '));
+          if (JSON.stringify(summary).length > 65536) throw new Error('summary json is oversized');
+          console.log(JSON.stringify({ ok: true, status: summary.status, passFail: summary.passFail }));
+          NODE
+
+      - name: Publish passed result to static leaderboard
+        if: ${{ steps.download_summary.outputs.judge_conclusion == 'success' }}
+        id: publish_leaderboard
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        with:
+          script: |
+            const fs = require('node:fs');
+            const summary = JSON.parse(fs.readFileSync('artifacts/report/pr-judge-summary.json', 'utf8'));
+            if (summary.status !== 'passed' || summary.passFail !== 'pass') {
+              core.info(`Skipping leaderboard update for status=${summary.status}`);
+              core.setOutput('updated', 'false');
+              return;
+            }
+
+            const inferSubmissionMeta = (submissionId) => {
+              const id = String(submissionId || '');
+              if (id.includes('oaj-codex-')) {
+                const effort = id.match(/oaj-codex-([a-z]+)-/)?.[1];
+                return { model: 'gpt-5.5', harness: 'Codex CLI', reasoningEffort: effort };
+              }
+              if (id.includes('oaj-opencode-deepseek-')) return { model: 'deepseek-v4-flash-free', harness: 'opencode' };
+              if (id.includes('oaj-opencode-qwen-')) return { model: 'Qwen', harness: 'opencode' };
+              return {};
+            };
+
+            const { owner, repo } = context.repo;
+
+            const sourceRunId = Number(process.env.RUN_ID || 0);
+            const sourceRun = sourceRunId
+              ? await github.rest.actions.getWorkflowRun({ owner, repo, run_id: sourceRunId })
+              : { data: { html_url: '' } };
+            const resolvePrMetadata = async () => {
+              try {
+                const pulls = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: summary.prHeadSha });
+                const pr = pulls.data.find((candidate) => candidate.state === 'open') ?? pulls.data[0];
+                if (!pr) return {};
+                return {
+                  solver: pr.user?.login,
+                  prNumber: pr.number,
+                  prUrl: pr.html_url,
+                };
+              } catch (error) {
+                core.info(`PR metadata lookup skipped: ${error?.message ?? error}`);
+                return {};
+              }
+            };
+            const prMetadata = await resolvePrMetadata();
+
+            const path = 'web/data/leaderboard.json';
+            const current = await github.rest.repos.getContent({ owner, repo, path, ref: 'main' });
+            if (Array.isArray(current.data)) throw new Error('leaderboard path resolved to a directory');
+            const currentText = Buffer.from(current.data.content, current.data.encoding).toString('utf8');
+            const rows = JSON.parse(currentText);
+            if (!Array.isArray(rows)) throw new Error('leaderboard json must be an array');
+
+            const entry = {
+              id: summary.resultHash,
+              problemId: summary.problemId,
+              submissionId: summary.submissionId,
+              solver: prMetadata.solver ?? 'unknown',
+              prNumber: prMetadata.prNumber,
+              prUrl: prMetadata.prUrl,
+              commitSha: summary.prHeadSha,
+              evidenceRunId: sourceRunId || undefined,
+              evidenceRunUrl: sourceRun.data.html_url || undefined,
+              passFail: summary.passFail,
+              runtimeMs: Number(summary.runtimeMs),
+              filesChanged: Number(summary.patchStats.filesChanged),
+              locAdded: Number(summary.patchStats.locAdded),
+              locDeleted: Number(summary.patchStats.locDeleted),
+              eligibilityStatus: 'eligible',
+              ...inferSubmissionMeta(summary.submissionId),
+            };
+            const next = [entry, ...rows.filter((row) => row.submissionId !== entry.submissionId && row.id !== entry.id)].slice(0, 100);
+            const nextText = `${JSON.stringify(next, null, 2)}\n`;
+            const content = Buffer.from(nextText, 'utf8').toString('base64');
+            fs.writeFileSync(path, nextText);
+            if (currentText !== nextText) {
+              await github.rest.repos.createOrUpdateFileContents({
+                owner,
+                repo,
+                path,
+                message: `Record OAJ scored result for ${summary.submissionId}`,
+                content,
+                sha: current.data.sha,
+                branch: 'main'
+              });
+            } else {
+              core.info('Leaderboard already contains this scored submission; skipping Pages deployment.');
+            }
+            core.setOutput('updated', currentText === nextText ? 'false' : 'true');
+
+      - name: Configure Pages
+        if: ${{ steps.publish_leaderboard.outputs.updated == 'true' }}
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b
+
+      - name: Upload Pages artifact
+        if: ${{ steps.publish_leaderboard.outputs.updated == 'true' }}
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        with:
+          path: web
+
+      - name: Deploy Pages
+        if: ${{ steps.publish_leaderboard.outputs.updated == 'true' }}
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+
+      - name: Comment sanitized result on PR
+        if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        with:
+          script: |
+            const fs = require('node:fs');
+            const summary = JSON.parse(fs.readFileSync('artifacts/report/pr-judge-summary.json', 'utf8'));
+            const pr = context.payload.workflow_run.pull_requests[0].number;
+            const escapeMarkdown = (value) => String(value)
+              .replace(/[\\`*_{}\[\]<>()#+.!|>-]/g, '\\$&')
+              .slice(0, 240);
+            const body = [
+              '### AgentOJ judge summary',
+              `Submission: ${escapeMarkdown(summary.submissionId)}`,
+              `Problem: ${escapeMarkdown(summary.problemId)}`,
+              `Status: ${escapeMarkdown(summary.status)}`,
+              `Result: ${escapeMarkdown(summary.passFail)}`,
+              `Runtime: ${Number(summary.runtimeMs)} ms`,
+              `Patch stats: ${Number(summary.patchStats.filesChanged)} files, +${Number(summary.patchStats.locAdded)}/-${Number(summary.patchStats.locDeleted)}`,
+              ...summary.validationMessages.map((message) => `- ${escapeMarkdown(message)}`),
+            ].join('\n');
+            try {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: pr, body });
+            } catch (error) {
+              if (error?.status === 403 || error?.status === 404) {
+                core.info(`PR comment skipped: GitHub token cannot write to issue ${pr} in this workflow context.`);
+                return;
+              }
+              throw error;
+            }
